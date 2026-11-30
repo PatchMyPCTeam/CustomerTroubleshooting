@@ -99,6 +99,8 @@ Some vendors only serve a download when the request carries specific headers, ty
 
 The section starts collapsed to one row under **Proxy** that shows what will be sent: `none`, the header count and where they came from, or the number of invalid lines. Click **Show** at the end of that row to open the product picker and, below it, the header box. Click **Hide** to fold them away again. Collapsing only hides the box; its headers are still sent.
 
+<img width="1076" height="1077" alt="image" src="https://github.com/user-attachments/assets/ddbd4b6c-18ad-4629-b282-c3edcaffc5d7" />
+
 Type one `Name: Value` per line. Blank lines and lines starting with `#` are skipped. Only **HTTP(S) GET**, **File download** and the **BROWSER** tab's fetch send them; every other check ignores them, and the box is greyed out when the target is not a web address. Invalid lines are listed before the run starts, not silently dropped.
 
 **Load from product** fills the box with one product's headers, which you can then edit. It reads `supportedproducts.xml` from disk and never downloads it. It finds the install folder from the `Path` value under `HKLM\SOFTWARE\Patch My PC Publishing Service` (or its `WOW6432Node` copy), then the default Program Files folder. The `Supported Products` sub-folder copy is the fallback. Hover the list to see which file it read. When Publisher is not installed, or the file is missing or cannot be read, the list says so and is greyed out; the tooltip gives the reason. You can still type headers by hand. The file holds no download URLs, so pick the product that matches the URL yourself.
