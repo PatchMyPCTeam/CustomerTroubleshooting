@@ -279,8 +279,105 @@ $PNT_Functions = {
     # Many CDNs and WAFs reject a request with no User-Agent, and that 403 looks like a corporate block.
     $script:HttpUserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PatchMyPC-ConnectivityTest/1.0'
 
+    function ConvertFrom-HeaderText {
+        param([string]$Text)
+        $hdrs = New-Object System.Collections.Generic.List[object]
+        $bad = New-Object System.Collections.Generic.List[string]
+        $n = 0
+        foreach ($ln in ([string]$Text -split "`r?`n")) {
+            $n++
+            $t = $ln.Trim()
+            if (-not $t -or $t.StartsWith('#')) { continue }
+            $i = $t.IndexOf(':')
+            $name = if ($i -gt 0) { $t.Substring(0, $i).Trim() } else { '' }
+            # RFC 7230 token characters only - .NET refuses anything else on the wire.
+            if ($name -notmatch '^[!#$%&''*+.^_`|~0-9A-Za-z-]+$') {
+                $bad.Add(('line {0}: {1}' -f $n, $t))
+                continue
+            }
+            $hdrs.Add([pscustomobject]@{ Name = $name; Value = $t.Substring($i + 1).Trim() })
+        }
+        [pscustomobject]@{ Headers = $hdrs.ToArray(); Invalid = $bad.ToArray() }
+    }
+
+    # Last one wins, as with repeated Headers.Set calls.
+    function Get-CustomHeader {
+        param($Headers, [string]$Name)
+        $v = $null
+        foreach ($h in @($Headers)) { if ($h -and [string]$h.Name -eq $Name) { $v = [string]$h.Value } }
+        return $v
+    }
+
+    # Mirrors the Publisher's WebClient Headers.Set: each header REPLACES any default of the same name.
+    # HttpClient merges DefaultRequestHeaders into the request, so a default left in place gets comma-joined.
+    function Set-CustomHeaders {
+        param($Client, $Request, $Headers)
+        $notes = @()
+        foreach ($h in @($Headers)) {
+            if (-not $h -or -not $h.Name) { continue }
+            $name = [string]$h.Name; $val = [string]$h.Value
+            try { [void]$Client.DefaultRequestHeaders.Remove($name) } catch {}
+            try { [void]$Request.Headers.Remove($name) } catch {}
+            if ($name -eq 'Host') {
+                try { $Request.Headers.Host = $val } catch { $notes += ('{0} - {1}' -f $name, $_.Exception.Message) }
+                continue
+            }
+            $ok = $false
+            try { $ok = $Request.Headers.TryAddWithoutValidation($name, $val) } catch {}
+            if (-not $ok) { $notes += ('{0} - .NET only allows it on request content, and a GET has none' -f $name) }
+        }
+        return $notes
+    }
+
+    function Add-HeaderReport {
+        param($Out, $Headers, [string]$Source, $Notes)
+        $list = @($Headers | Where-Object { $_ -and $_.Name })
+        if (-not $list.Count) { return }
+        $Out.Add(("  Extra headers  : {0} (from {1})" -f $list.Count, $(if ($Source) { $Source } else { 'manual' })))
+        foreach ($h in $list) { $Out.Add(("                   {0}: {1}" -f $h.Name, $h.Value)) }
+        foreach ($n in @($Notes)) { if ($n) { $Out.Add(("  NOT SENT       : {0}" -f $n)) } }
+    }
+
+    function Add-UserAgentLine {
+        param($Out, $Headers, [string]$Default)
+        $ua = Get-CustomHeader -Headers $Headers -Name 'User-Agent'
+        if ($null -eq $ua) { $Out.Add(("  User-Agent     : {0}" -f $Default)); return }
+        $Out.Add(("  User-Agent     : {0}" -f $ua))
+        $Out.Add("                   (custom - replaces this tool's default, as the Publisher's Headers.Set does)")
+    }
+
+    # .NET Framework rewrites RequestMessage.RequestUri to a custom Host, which would read as a redirect.
+    function Get-FinalUri {
+        param($Response, [string]$Url, $Headers)
+        $final = $Response.RequestMessage.RequestUri.AbsoluteUri
+        $hv = Get-CustomHeader -Headers $Headers -Name 'Host'
+        if ($hv -and $final -ne $Url) {
+            try {
+                $a = [uri]$Url; $b = [uri]$final
+                if ($b.Host -eq ($hv -replace ':\d+$', '') -and $b.Scheme -eq $a.Scheme -and $b.PathAndQuery -eq $a.PathAndQuery) { return $Url }
+            }
+            catch {}
+        }
+        $final
+    }
+
+    # Vendor CDNs serve their own "Access Denied" page for bot protection; that is not this network.
+    function Get-CdnName {
+        param($Response)
+        $v = $null; $srv = ''; $via = ''
+        try { if ($Response.Headers.TryGetValues('Server', [ref]$v)) { $srv = $v -join ', ' } } catch {}
+        $v = $null
+        try { if ($Response.Headers.TryGetValues('Via', [ref]$v)) { $via = $v -join ', ' } } catch {}
+        if ($srv -match '(?i)akamai') { return 'Akamai' }
+        if ($srv -match '(?i)cloudflare') { return 'Cloudflare' }
+        $amz = $false
+        try { $amz = $Response.Headers.Contains('X-Amz-Cf-Id') } catch {}
+        if ($srv -match '(?i)cloudfront' -or $via -match '(?i)cloudfront' -or $amz) { return 'Amazon CloudFront' }
+        return $null
+    }
+
     function Invoke-HttpTest {
-        param([string]$Url, $ProxyObj, [string]$ProxyMode = 'System', [int]$TimeoutSec = 30)
+        param([string]$Url, $ProxyObj, [string]$ProxyMode = 'System', [int]$TimeoutSec = 30, $Headers, [string]$HeaderSource)
         $out = New-Object System.Collections.Generic.List[string]
         $out.Add("=== HTTP(S) GET : $Url ===")
         $handler = New-Object System.Net.Http.HttpClientHandler
@@ -309,19 +406,24 @@ $PNT_Functions = {
         $client = New-Object System.Net.Http.HttpClient($handler)
         $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
         try { $client.DefaultRequestHeaders.UserAgent.ParseAdd($script:HttpUserAgent) } catch {}
-        $out.Add(("  User-Agent     : {0}" -f $script:HttpUserAgent))
+        Add-UserAgentLine -Out $out -Headers $Headers -Default $script:HttpUserAgent
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $Url)
+            $notes = @(Set-CustomHeaders -Client $client -Request $req -Headers $Headers)
+            Add-HeaderReport -Out $out -Headers $Headers -Source $HeaderSource -Notes $notes
             $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             $sw.Stop()
             $code = [int]$resp.StatusCode
             $out.Add(("  Status         : {0} {1}" -f $code, $resp.ReasonPhrase))
             $out.Add(("  Elapsed        : {0} ms" -f $sw.ElapsedMilliseconds))
-            $finalUri = $resp.RequestMessage.RequestUri.AbsoluteUri
+            $finalUri = Get-FinalUri -Response $resp -Url $Url -Headers $Headers
             if ($finalUri -ne $Url) { $out.Add("  Redirected to  : $finalUri") }
             $srv = $null
             if ($resp.Headers.TryGetValues('Server', [ref]$srv)) { $out.Add(("  Server         : {0}" -f ($srv -join ', '))) }
+            $cenc = @()
+            try { $cenc = @($resp.Content.Headers.ContentEncoding) } catch {}
+            if ($cenc.Count) { $out.Add(("  Encoding       : {0} (Content-Encoding)" -f ($cenc -join ', '))) }
 
             # 407 is the proxy refusing THIS ACCOUNT, so it is reported apart from 404/500 "reached".
             if ($code -eq 407) {
@@ -361,9 +463,23 @@ $PNT_Functions = {
                 $out.Add("                   The server answered, so DNS, the proxy, TCP and TLS all worked.")
                 $out.Add("                   The status above is the site's own decision about the request.")
                 if ($code -eq 403 -or $code -eq 429 -or $code -eq 406) {
-                    $out.Add("                   403/406/429 on a direct file link is usually bot protection")
-                    $out.Add("                   (Cloudflare and friends), not a block on this machine. The")
-                    $out.Add("                   'File download' check requests it the way a downloader would.")
+                    $cdn = Get-CdnName -Response $resp
+                    if ($cdn) {
+                        $out.Add(("                   403/406/429 from the vendor's CDN ({0}) is usually bot" -f $cdn))
+                        $out.Add("                   protection judging the request headers, not a block on this")
+                        if (@($Headers | Where-Object { $_ -and $_.Name }).Count) {
+                            $out.Add("                   machine. It refused the custom headers too, so they may be")
+                            $out.Add("                   outdated or belong to a different product.")
+                        }
+                        else {
+                            $out.Add("                   machine. Try Request headers > Load from product for this URL.")
+                        }
+                    }
+                    else {
+                        $out.Add("                   403/406/429 on a direct file link is usually bot protection")
+                        $out.Add("                   (Cloudflare and friends), not a block on this machine. The")
+                        $out.Add("                   'File download' check requests it the way a downloader would.")
+                    }
                 }
             }
             # A proxy block page answers 200 from a different host, so compare served host against requested.
@@ -394,7 +510,7 @@ $PNT_Functions = {
 
     # A headers-only GET does not prove a FILE gets through - a scanner passes HTML then blocks the .exe.
     function Invoke-DownloadTest {
-        param([string]$Url, $ProxyObj, [string]$ProxyMode = 'System', [int]$TimeoutSec = 90, [int]$MaxBytes = 8388608)
+        param([string]$Url, $ProxyObj, [string]$ProxyMode = 'System', [int]$TimeoutSec = 90, [int]$MaxBytes = 8388608, $Headers, [string]$HeaderSource)
         $out = New-Object System.Collections.Generic.List[string]
         $out.Add("=== FILE DOWNLOAD : $Url ===")
 
@@ -439,14 +555,15 @@ $PNT_Functions = {
             return ('{0:N2} GB' -f ($N / 1GB))
         }
 
+        # No generic 'access denied': CDN bot protection pages say it too, so it proves nothing.
         $filterNames = @('zscaler', 'bluecoat', 'blue coat', 'forcepoint', 'websense', 'netskope', 'iboss',
             'barracuda', 'fortiguard', 'fortinet', 'sophos', 'mcafee', 'trellix', 'squid',
             'palo alto', 'check point', 'checkpoint', 'trend micro', 'umbrella', 'symantec',
             'sonicwall', 'watchguard', 'untangle', 'smoothwall', 'lightspeed', 'contentkeeper',
-            'web filter', 'content filter', 'access denied', 'blocked by', 'policy violation',
+            'web filter', 'content filter', 'blocked by', 'policy violation',
             'your organization', 'your organisation', 'network administrator')
         function Add-BodyHints {
-            param($Out, [byte[]]$B, [int]$N)
+            param($Out, [byte[]]$B, [int]$N, [switch]$TitleOnly)
             if ($N -le 0) { return }
             $txt = ''
             try { $txt = [System.Text.Encoding]::UTF8.GetString($B, 0, $N) } catch { return }
@@ -454,6 +571,7 @@ $PNT_Functions = {
                 $t = ($Matches[1] -replace '\s+', ' ').Trim()
                 if ($t) { $Out.Add(("  Page title     : {0}" -f $t)) }
             }
+            if ($TitleOnly) { return $false }
             $hits = @()
             foreach ($nm in $filterNames) { if ($txt -match [regex]::Escape($nm)) { $hits += $nm } }
             if ($hits.Count) {
@@ -515,17 +633,20 @@ $PNT_Functions = {
         try { $client.DefaultRequestHeaders.UserAgent.ParseAdd($script:HttpUserAgent) } catch {}
         # Downloaders do not ask for HTML; saying so stops some CDNs serving a landing page.
         try { $client.DefaultRequestHeaders.Accept.ParseAdd('*/*') } catch {}
+        if (@($Headers | Where-Object { $_ -and $_.Name }).Count) { Add-UserAgentLine -Out $out -Headers $Headers -Default $script:HttpUserAgent }
 
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $resp = $null; $stream = $null
         try {
             $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $Url)
+            $notes = @(Set-CustomHeaders -Client $client -Request $req -Headers $Headers)
+            Add-HeaderReport -Out $out -Headers $Headers -Source $HeaderSource -Notes $notes
             $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             $code = [int]$resp.StatusCode
             $ttfb = $sw.ElapsedMilliseconds
             $out.Add(("  Status         : {0} {1}" -f $code, $resp.ReasonPhrase))
             $out.Add(("  Headers after  : {0} ms" -f $ttfb))
-            $finalUri = $resp.RequestMessage.RequestUri.AbsoluteUri
+            $finalUri = Get-FinalUri -Response $resp -Url $Url -Headers $Headers
             if ($finalUri -ne $Url) { $out.Add("  Redirected to  : $finalUri") }
 
             $ctype = ''
@@ -534,6 +655,9 @@ $PNT_Functions = {
             $declared = -1
             try { if ($resp.Content.Headers.ContentLength -ne $null) { $declared = [long]$resp.Content.Headers.ContentLength } } catch {}
             $out.Add(("  Content-Length : {0}" -f $(if ($declared -ge 0) { '{0} ({1} bytes)' -f (Format-Bytes $declared), $declared } else { '(not sent - chunked or streamed)' })))
+            $cenc = @()
+            try { $cenc = @($resp.Content.Headers.ContentEncoding) } catch {}
+            if ($cenc.Count) { $out.Add(("  Encoding       : {0} (Content-Encoding)" -f ($cenc -join ', '))) }
             $disp = $null
             try { if ($resp.Content.Headers.TryGetValues('Content-Disposition', [ref]$disp)) { $out.Add(("  Disposition    : {0}" -f ($disp -join ', '))) } } catch {}
             $srv = $null
@@ -548,9 +672,23 @@ $PNT_Functions = {
                 $pv = Read-Preview -Response $resp
                 $pkind = Get-BodyKind -B $pv.Bytes -N $pv.Count
                 if ($pv.Count -gt 0) { $out.Add(("  Refusal body   : {0}, {1}" -f $pkind, (Format-Bytes $pv.Count))) }
-                $filtered = Add-BodyHints -Out $out -B $pv.Bytes -N $pv.Count
+                $refused = ($code -eq 403 -or $code -eq 429 -or $code -eq 406)
+                $cdn = if ($refused) { Get-CdnName -Response $resp } else { $null }
+                $filtered = Add-BodyHints -Out $out -B $pv.Bytes -N $pv.Count -TitleOnly:([bool]$cdn)
                 $out.Add(("  RESULT         : FAIL - the server refused to serve the file (HTTP {0})." -f $code))
-                if ($filtered) {
+                if ($cdn) {
+                    $out.Add(("                   The vendor's CDN ({0}) refused the request. That is usually" -f $cdn))
+                    $out.Add("                   bot protection judging the request headers, not a block on")
+                    if (@($Headers | Where-Object { $_ -and $_.Name }).Count) {
+                        $out.Add("                   this network. The CDN still refused the custom headers sent,")
+                        $out.Add("                   so they may be outdated or belong to a different product.")
+                    }
+                    else {
+                        $out.Add("                   this network. Use Request headers > Load from product with")
+                        $out.Add("                   the product that matches this URL, then run again.")
+                    }
+                }
+                elseif ($filtered) {
                     $out.Add("                   The refusal came from a filtering product on this network,")
                     $out.Add("                   not from the website. Have the URL allowed and try again.")
                 }
@@ -606,6 +744,13 @@ $PNT_Functions = {
             elseif ($total -gt 0) {
                 $out.Add(("  SHA-256        : {0}" -f $hash))
                 $out.Add(("                   (of the {0} that arrived, NOT of the whole file)" -f (Format-Bytes $total)))
+            }
+            # No AutomaticDecompression, matching WebClient: the bytes above are the bytes on the wire.
+            if (@($cenc | Where-Object { $_ -match '^(x-gzip|gzip|deflate|br)$' }).Count) {
+                $out.Add(("  NOTE           : the server compressed the body (Content-Encoding: {0})." -f ($cenc -join ', ')))
+                $out.Add("                   The size, SHA-256 and file type above describe the COMPRESSED")
+                $out.Add("                   bytes, not the file. The Publisher's WebClient does not decompress")
+                $out.Add("                   either, so this may be exactly what the Publisher saves to disk.")
             }
 
             # Order matters: a block page dressed as a 200 must be called out before anything looks acceptable.
@@ -667,10 +812,11 @@ $PNT_Functions = {
     }
 
     function Get-HttpContent {
-        param([string]$Url, $ProxyObj, [string]$ProxyMode = 'System', [int]$TimeoutSec = 30, [int]$MaxChars = 524288)
+        param([string]$Url, $ProxyObj, [string]$ProxyMode = 'System', [int]$TimeoutSec = 30, [int]$MaxChars = 524288, $Headers, [string]$HeaderSource)
         $res = [pscustomobject]@{
             Ok = $false; Status = $null; Reason = $null; ContentType = $null; Body = ''
             BodyChars = 0; Truncated = $false; ProxyUsed = $null; FinalUrl = $Url; Error = $null
+            ContentEncoding = $null; HeaderLines = @(); ContentLength = $null; Binary = $false
         }
         $handler = New-Object System.Net.Http.HttpClientHandler
         $handler.AllowAutoRedirect = $true
@@ -688,30 +834,58 @@ $PNT_Functions = {
         $client = New-Object System.Net.Http.HttpClient($handler)
         $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
         try { $client.DefaultRequestHeaders.UserAgent.ParseAdd('Mozilla/5.0 (Windows NT 10.0; Win64; x64) ConnTest') } catch {}
+        $resp = $null; $reader = $null
         try {
-            $resp = $client.GetAsync($Url).GetAwaiter().GetResult()
+            $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $Url)
+            $notes = @(Set-CustomHeaders -Client $client -Request $req -Headers $Headers)
+            if (@($Headers | Where-Object { $_ -and $_.Name }).Count) {
+                $hl = New-Object System.Collections.Generic.List[string]
+                Add-UserAgentLine -Out $hl -Headers $Headers -Default 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ConnTest'
+                Add-HeaderReport -Out $hl -Headers $Headers -Source $HeaderSource -Notes $notes
+                $res.HeaderLines = $hl.ToArray()
+            }
+            # Headers only: an installer URL would otherwise download in full and hit the timeout.
+            $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             $res.Status = [int]$resp.StatusCode
             $res.Reason = $resp.ReasonPhrase
             $res.Ok = $resp.IsSuccessStatusCode
-            $res.FinalUrl = $resp.RequestMessage.RequestUri.AbsoluteUri
+            $res.FinalUrl = Get-FinalUri -Response $resp -Url $Url -Headers $Headers
             if ($resp.Content.Headers.ContentType) { $res.ContentType = $resp.Content.Headers.ContentType.ToString() }
-            # Some endpoints are megabytes; rendering the rest just freezes the UI.
-            $full = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            $res.BodyChars = $full.Length
-            if ($MaxChars -gt 0 -and $full.Length -gt $MaxChars) {
-                $res.Body = $full.Substring(0, $MaxChars)
-                $res.Truncated = $true
+            try { if ($resp.Content.Headers.ContentEncoding.Count) { $res.ContentEncoding = ($resp.Content.Headers.ContentEncoding -join ', ') } } catch {}
+            try { if ($null -ne $resp.Content.Headers.ContentLength) { $res.ContentLength = [long]$resp.Content.Headers.ContentLength } } catch {}
+            $media = ''; try { $media = [string]$resp.Content.Headers.ContentType.MediaType } catch {}
+            $attach = $false; try { $attach = ($resp.Content.Headers.ContentDisposition.DispositionType -eq 'attachment') } catch {}
+            $res.Binary = if ($media) { $media -notmatch '(?i)^text/|[/+-](json|xml|javascript|ecmascript)$' } else { $attach }
+            if (-not $res.Binary) {
+                $enc = [System.Text.Encoding]::UTF8
+                try { $cs = $resp.Content.Headers.ContentType.CharSet; if ($cs) { $enc = [System.Text.Encoding]::GetEncoding($cs.Trim('"')) } } catch {}
+                $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                try { if ($stream.CanTimeout) { $stream.ReadTimeout = $TimeoutSec * 1000 } } catch {}
+                $reader = New-Object System.IO.StreamReader($stream, $enc, $true)
+                # Some endpoints are megabytes; rendering them freezes the UI. One char past the cap proves there was more.
+                $limit = if ($MaxChars -gt 0) { $MaxChars + 1 } else { [int]::MaxValue }
+                $sb = New-Object System.Text.StringBuilder
+                $buf = New-Object char[] 8192
+                while ($sb.Length -lt $limit) {
+                    $n = $reader.Read($buf, 0, [math]::Min($buf.Length, $limit - $sb.Length))
+                    if ($n -le 0) { break }
+                    [void]$sb.Append($buf, 0, $n)
+                }
+                if ($MaxChars -gt 0 -and $sb.Length -gt $MaxChars) { $sb.Length = $MaxChars; $res.Truncated = $true }
+                $res.Body = $sb.ToString()
+                $res.BodyChars = $res.Body.Length
             }
-            else {
-                $res.Body = $full
-            }
-            $resp.Dispose()
         }
         catch {
             $ex = $_.Exception; while ($ex.InnerException) { $ex = $ex.InnerException }
             $res.Error = ("[{0}] {1}" -f $ex.GetType().Name, $ex.Message)
         }
-        finally { $client.Dispose() }
+        finally {
+            # Disposing before the end aborts the connection rather than draining the rest of the body.
+            if ($reader) { try { $reader.Dispose() } catch {} }
+            if ($resp) { try { $resp.Dispose() } catch {} }
+            $client.Dispose()
+        }
         return $res
     }
 
@@ -2791,6 +2965,53 @@ public static void Notify() {
         $out
     }
 
+    # The root copy is current; the Supported Products folder holds an older one.
+    function Find-SupportedProductsXml {
+        $info = Get-PublisherInfo
+        if (-not $info.Installed) { return [pscustomobject]@{ Path = $null; Error = 'Publishing Service not installed here, so there is no supportedproducts.xml to read.' } }
+        foreach ($c in @((Join-Path $info.Path 'supportedproducts.xml'), (Join-Path $info.Path 'Supported Products\SupportedProducts.xml'))) {
+            if (Test-Path -LiteralPath $c) { return [pscustomobject]@{ Path = $c; Error = $null } }
+        }
+        [pscustomobject]@{ Path = $null; Error = ('No supportedproducts.xml in {0}' -f $info.Path) }
+    }
+
+    # The XML holds no download URLs, so the user picks a product instead.
+    function Get-HeaderProducts {
+        param([string]$Path)
+        $res = [pscustomobject]@{ Path = $null; Products = @(); Error = $null }
+        if (-not $Path) {
+            $f = Find-SupportedProductsXml
+            if (-not $f.Path) { $res.Error = $f.Error; return $res }
+            $Path = $f.Path
+        }
+        $res.Path = $Path
+        $doc = New-Object System.Xml.XmlDocument
+        try {
+            $set = New-Object System.Xml.XmlReaderSettings
+            $set.DtdProcessing = [System.Xml.DtdProcessing]::Ignore
+            $set.XmlResolver = $null
+            $rd = [System.Xml.XmlReader]::Create($Path, $set)
+            try { $doc.Load($rd) } finally { $rd.Dispose() }
+        }
+        catch {
+            $ex = $_.Exception; while ($ex.InnerException) { $ex = $ex.InnerException }
+            $res.Error = ('{0} could not be read: {1}' -f $Path, $ex.Message)
+            return $res
+        }
+        $list = foreach ($node in $doc.SelectNodes('//AdditionalDownloadHeaders')) {
+            $name = ''
+            try { $name = $node.ParentNode.GetAttribute('name') } catch {}
+            if (-not $name) { continue }
+            $hs = @(foreach ($h in $node.SelectNodes('Header')) {
+                    $hn = $h.GetAttribute('Name')
+                    if ($hn) { [pscustomobject]@{ Name = $hn; Value = $h.GetAttribute('Value') } }
+                })
+            if ($hs.Count) { [pscustomobject]@{ Name = $name; Headers = $hs } }
+        }
+        $res.Products = @($list | Sort-Object -Property Name)
+        $res
+    }
+
     # Only a small window is searched - a multi-megabyte string costs hundreds of ms per call.
     function ConvertFrom-CmTraceStamp {
         param([string]$Text, [int]$From, [regex]$Rx, [int]$Window = 8192)
@@ -2945,7 +3166,7 @@ public static void Notify() {
 
     # Central dispatcher, shared by the in-process and headless SYSTEM paths so results match.
     function Invoke-RequestedTests {
-        param([string[]]$Tests, [string]$Url, $ProxyObj, [string]$ProxyMode, [int]$MaxFetchChars = 524288)
+        param([string[]]$Tests, [string]$Url, $ProxyObj, [string]$ProxyMode, [int]$MaxFetchChars = 524288, $Headers, [string]$HeaderSource)
         # Each check is isolated: without this one failure threw out of the loop, skipping all the rest.
         $titles = @{
             ProxyView = 'PROXY CONFIGURATION'; DnsCfg = 'DNS CONFIGURATION'; Http = 'HTTP(S) GET'
@@ -2959,8 +3180,8 @@ public static void Notify() {
                 switch ($t) {
                     'ProxyView' { Get-ProxyConfigView -SampleUrl $Url }
                     'DnsCfg' { Get-DnsConfig -TargetUrl $Url }
-                    'Http' { Invoke-HttpTest -Url $Url -ProxyObj $ProxyObj -ProxyMode $ProxyMode }
-                    'Download' { Invoke-DownloadTest -Url $Url -ProxyObj $ProxyObj -ProxyMode $ProxyMode }
+                    'Http' { Invoke-HttpTest -Url $Url -ProxyObj $ProxyObj -ProxyMode $ProxyMode -Headers $Headers -HeaderSource $HeaderSource }
+                    'Download' { Invoke-DownloadTest -Url $Url -ProxyObj $ProxyObj -ProxyMode $ProxyMode -Headers $Headers -HeaderSource $HeaderSource }
                     'Ports' { Invoke-PortTest -Url $Url -ProxyObj $ProxyObj }
                     'Smb' { Invoke-SmbTest -Url $Url }
                     'Rpc' { Invoke-RpcTest -Url $Url }
@@ -2973,16 +3194,20 @@ public static void Notify() {
                     'CertRev' { Invoke-CertTrustTest -Url $Url -ProxyObj $ProxyObj -ProxyMode $ProxyMode }
                     'Fetch' {
                         # Returns the body between markers so the Browser tab can render what THIS account received.
-                        $c = Get-HttpContent -Url $Url -ProxyObj $ProxyObj -ProxyMode $ProxyMode -TimeoutSec 25 -MaxChars $MaxFetchChars
+                        $c = Get-HttpContent -Url $Url -ProxyObj $ProxyObj -ProxyMode $ProxyMode -TimeoutSec 25 -MaxChars $MaxFetchChars -Headers $Headers -HeaderSource $HeaderSource
                         Write-Output '<<<CT-FETCH-META>>>'
                         Write-Output "Status=$($c.Status)"
                         Write-Output "Reason=$($c.Reason)"
                         Write-Output "ContentType=$($c.ContentType)"
+                        Write-Output "ContentEncoding=$($c.ContentEncoding)"
                         Write-Output "ProxyUsed=$($c.ProxyUsed)"
                         Write-Output "FinalUrl=$($c.FinalUrl)"
+                        Write-Output "ContentLength=$($c.ContentLength)"
+                        Write-Output "Binary=$($c.Binary)"
                         Write-Output "BodyChars=$($c.BodyChars)"
                         Write-Output "Truncated=$($c.Truncated)"
                         Write-Output "Error=$($c.Error)"
+                        foreach ($hl in @($c.HeaderLines)) { Write-Output "HeaderLine=$hl" }
                         Write-Output '<<<CT-FETCH-BODY>>>'
                         foreach ($ln in ([string]$c.Body -split "`r?`n")) { Write-Output $ln }
                         Write-Output '<<<CT-FETCH-END>>>'
@@ -3545,7 +3770,8 @@ deleted when the tool closes.
             [string]$Mode, [string]$PHost, [int]$PPort, [string]$PUser, [string]$PPass,
             [bool]$UseDefaultCreds = $false,
             [string]$ExpectedSha256,
-            [int]$SelfDeleteMinutes = 60)
+            [int]$SelfDeleteMinutes = 60,
+            [string]$HeaderText = '', [string]$HeaderSource = '')
         $tmp = [System.IO.Path]::GetTempPath()
         $pf = Join-Path $tmp ('pmpc_ct_{0}.bin' -f ([guid]::NewGuid().ToString('N')))
         $of = Join-Path $tmp ('pmpc_ct_{0}.out' -f ([guid]::NewGuid().ToString('N')))
@@ -3594,6 +3820,7 @@ deleted when the tool closes.
                     Targets = @($Url); Tests = $Tests; ProxyMode = $Mode
                     PHost = $PHost; PPort = $PPort; PUser = $PUser; PPass = $PPass
                     UseDefaultCreds = [bool]$UseDefaultCreds
+                    HeaderText = [string]$HeaderText; HeaderSource = [string]$HeaderSource
                 } -Path $pf
             }
             $arg = ('-NonInteractive -NoProfile -ExecutionPolicy Bypass -File "{0}" -SystemTest -ParamFile "{1}" -OutFile "{2}"' -f $runPath, $pf, $of)
@@ -3871,7 +4098,18 @@ if ($SystemTest) {
 
     # Called at every stage, so a hard failure part-way still leaves the parent something to show.
     $flush = {
-        if ($OutFile) { try { $lines | Set-Content -Path $OutFile -Encoding UTF8 -ErrorAction SilentlyContinue } catch {} }
+        if ($OutFile) {
+            try { $lines | Set-Content -Path $OutFile -Encoding UTF8 -ErrorAction Stop }
+            catch {
+                # A file that silently stops at the header reads as "no response"; say why instead.
+                $why = $_.Exception.Message
+                try {
+                    $short = @($lines | ForEach-Object { if ($_.Length -gt 65536) { $_.Substring(0, 65536) } else { $_ } })
+                    $short + ("  ERROR          : could not write results: {0}" -f $why) | Set-Content -Path $OutFile -Encoding UTF8 -ErrorAction Stop
+                }
+                catch {}
+            }
+        }
     }
 
     $lines.Add("############ SYSTEM CONTEXT TEST ############")
@@ -3898,6 +4136,9 @@ if ($SystemTest) {
         $tests = if ($p -and $p.Tests) { @($p.Tests) }  else { @('ProxyView', 'Http') }
         $maxCh = if ($p -and $p.MaxFetchChars) { [int]$p.MaxFetchChars } else { 524288 }
         $useDc = [bool]($p -and $p.UseDefaultCreds)
+        # Sent as raw text so a single header survives the JSON round trip; invalid lines were refused in the GUI.
+        $hdrs = if ($p -and $p.HeaderText) { (ConvertFrom-HeaderText -Text ([string]$p.HeaderText)).Headers } else { @() }
+        $hdrSrc = if ($p -and $p.HeaderSource) { [string]$p.HeaderSource } else { '' }
         if ($OutFile) { $script:CertSaveDir = Split-Path -Parent $OutFile }
 
         # Resolving the proxy can mean a WPAD probe: slow, and the most likely thing to stall as a service.
@@ -3919,7 +4160,7 @@ if ($SystemTest) {
             $lines.Add(''); $lines.Add("======================================================")
             & $flush
             try {
-                (Invoke-RequestedTests -Tests $tests -Url $t -ProxyObj $proxy -ProxyMode $mode -MaxFetchChars $maxCh) |
+                (Invoke-RequestedTests -Tests $tests -Url $t -ProxyObj $proxy -ProxyMode $mode -MaxFetchChars $maxCh -Headers $hdrs -HeaderSource $hdrSrc) |
                 ForEach-Object { $lines.Add($_) }
             }
             catch {
@@ -5002,7 +5243,7 @@ $boldFont = $script:UiFontBold
 # Fully docked. Docking resolves highest z-order first, so the Fill control is added FIRST.
 
 $pnlSteps = New-Object System.Windows.Forms.Panel
-$pnlSteps.Dock = 'Top'; $pnlSteps.Size = New-Object System.Drawing.Size(1024, 212)
+$pnlSteps.Dock = 'Top'; $pnlSteps.Size = New-Object System.Drawing.Size(1024, 240)
 
 $lblStep1 = New-SectionLabel -Text 'What to test' -Location '16,10'
 
@@ -5215,6 +5456,182 @@ $lblWinHttpCap.Text = 'Machine (WinHTTP)'; $lblWinHttpCap.Location = '16,174'; $
 $lblWinHttp = New-Object System.Windows.Forms.Label
 $lblWinHttp.Text = ''; $lblWinHttp.Location = '196,174'; $lblWinHttp.AutoSize = $true; $lblWinHttp.MaximumSize = '560,0'
 
+$ruleHdr = New-Rule -Location '16,202' -Width 992
+
+$lblStep3 = New-SectionLabel -Text 'Request headers' -Location '16,214'
+
+# Always visible, so the headers in use show even while the box is collapsed.
+$lblHdrSum = New-Object System.Windows.Forms.Label
+$lblHdrSum.Text = ''; $lblHdrSum.Location = '196,214'; $lblHdrSum.AutoSize = $true
+
+# Same link style as 'Run as (more info)'; LinkLabel is not matched by the recursive themer.
+$lnkHdrToggle = New-Object System.Windows.Forms.LinkLabel
+$lnkHdrToggle.Text = 'Show'; $lnkHdrToggle.Location = '260,214'; $lnkHdrToggle.AutoSize = $true
+$lnkHdrToggle.LinkBehavior = 'HoverUnderline'
+$lnkHdrToggle.LinkColor = $script:Pal.Accent
+$lnkHdrToggle.ActiveLinkColor = $script:Pal.Accent
+$lnkHdrToggle.VisitedLinkColor = $script:Pal.Accent
+
+$lblHdrPick = New-Object System.Windows.Forms.Label
+$lblHdrPick.Text = 'Load from product'; $lblHdrPick.Location = '16,242'; $lblHdrPick.AutoSize = $true
+
+$cboHdrProduct = New-Object System.Windows.Forms.ComboBox
+$cboHdrProduct.Location = '196,238'; $cboHdrProduct.Size = '460,26'; $cboHdrProduct.Anchor = 'Top,Left'
+$cboHdrProduct.DropDownStyle = 'DropDownList'; $cboHdrProduct.MaxDropDownItems = 20; $cboHdrProduct.DropDownWidth = 460
+
+# Form font, not mono, so it reads like the rest of the page.
+$txtHeaders = New-Object System.Windows.Forms.TextBox
+$txtHeaders.Location = '16,272'; $txtHeaders.Size = '992,74'; $txtHeaders.Anchor = 'Top,Left,Right'
+$txtHeaders.Multiline = $true; $txtHeaders.AcceptsReturn = $true; $txtHeaders.WordWrap = $false
+$txtHeaders.ScrollBars = 'Vertical'
+
+$script:HdrBody = @($lblHdrPick, $cboHdrProduct, $txtHeaders)
+foreach ($c in $script:HdrBody) { $c.Visible = $false }
+$script:HdrExpanded = $false
+
+$script:HeaderTests = @('Http', 'Download', 'Fetch')
+$script:HdrProducts = $null
+$script:HdrPickOk = $true
+$script:HdrLoadedName = $null
+$script:HdrLoadedText = $null
+
+function Get-HeaderSource {
+    if (-not $script:HdrLoadedName) { return 'manual' }
+    if ($txtHeaders.Text -eq $script:HdrLoadedText) { return $script:HdrLoadedName }
+    'manual, edited from ' + $script:HdrLoadedName
+}
+
+function Test-HeadersApply {
+    param([string[]]$Tests)
+    if (-not (Get-TargetInfo -Target $cboTarget.Text).IsHttp) { return $false }
+    @($Tests | Where-Object { $script:HeaderTests -contains $_ }).Count -gt 0
+}
+
+function Get-RunHeaderText {
+    param([string[]]$Tests)
+    if (Test-HeadersApply -Tests $Tests) { [string]$txtHeaders.Text } else { '' }
+}
+
+function Confirm-RunHeaders {
+    param([string[]]$Tests)
+    if (-not (Test-HeadersApply -Tests $Tests)) { return $true }
+    $bad = @((ConvertFrom-HeaderText -Text $txtHeaders.Text).Invalid)
+    if (-not $bad.Count) { return $true }
+    Set-HeadersExpanded $true
+    [void][System.Windows.Forms.MessageBox]::Show($form, ("These lines under Request headers are not valid 'Name: Value' headers:`r`n`r`n{0}`r`n`r`nFix them, delete them or start them with #, then run again." -f ($bad -join "`r`n")), 'Request headers', 'OK', 'Warning')
+    $false
+}
+
+$script:HdrHint = "One 'Name: Value' per line, # = comment.`r`nUsed by HTTP(S) GET, File download and Page fetch."
+
+function Update-HeaderState {
+    $tip = $script:HdrHint
+    $p = ConvertFrom-HeaderText -Text $txtHeaders.Text
+    $nBad = @($p.Invalid).Count; $nOk = @($p.Headers).Count
+    if (-not (Get-TargetInfo -Target $cboTarget.Text).IsHttp) {
+        $lblHdrSum.Text = 'not used - the target is not a web address'; $lblHdrSum.ForeColor = $script:Pal.TextDim
+    }
+    elseif ($nBad) {
+        $lblHdrSum.Text = ('{0} invalid line{1} - fix before running' -f $nBad, $(if ($nBad -eq 1) { '' } else { 's' }))
+        $lblHdrSum.ForeColor = $script:Pal.Warning
+        $tip = "Not valid 'Name: Value' lines:`r`n" + (@($p.Invalid) -join "`r`n")
+    }
+    elseif (-not $nOk) {
+        $lblHdrSum.Text = 'none'; $lblHdrSum.ForeColor = $script:Pal.TextDim
+    }
+    else {
+        $lblHdrSum.Text = ('{0} header{1} (from {2})' -f $nOk, $(if ($nOk -eq 1) { '' } else { 's' }), (Get-HeaderSource))
+        $lblHdrSum.ForeColor = $script:Pal.Text
+    }
+    $lnkHdrToggle.Left = $lblHdrSum.Right + 12
+    if ($script:ToolTips) { $script:ToolTips.SetToolTip($lblHdrSum, $tip) }
+}
+
+# Presentation only - the headers in the box are sent whether it is shown or not.
+function Set-HeadersExpanded {
+    param([bool]$On)
+    $script:HdrExpanded = $On
+    foreach ($c in $script:HdrBody) { $c.Visible = $On }
+    $lnkHdrToggle.Text = if ($On) { 'Hide' } else { 'Show' }
+    $pnlSteps.Height = if ($On) { $txtHeaders.Bottom + 12 }
+    else { [Math]::Max($lblStep3.Bottom, $lnkHdrToggle.Bottom) + 7 }
+}
+$lnkHdrToggle.Add_LinkClicked({ Set-HeadersExpanded (-not $script:HdrExpanded) })
+
+function Sync-HeadersToTarget {
+    $on = [bool](Get-TargetInfo -Target $cboTarget.Text).IsHttp
+    Set-BoxActive $txtHeaders $on
+    $cboHdrProduct.Enabled = ($on -and $script:HdrPickOk)
+    Update-HeaderState
+}
+
+# A disabled control shows no tooltip, so the label carries the reason too.
+function Set-HeaderPickerTip {
+    param([string]$Tip)
+    if (-not $script:ToolTips) { return }
+    $script:ToolTips.SetToolTip($cboHdrProduct, $Tip)
+    $script:ToolTips.SetToolTip($lblHdrPick, $Tip)
+}
+
+function Set-HeaderPickerUnavailable {
+    param([string]$Item, [string]$Reason)
+    $script:HdrPickOk = $false
+    $cboHdrProduct.Items.Clear()
+    [void]$cboHdrProduct.Items.Add($Item)
+    $cboHdrProduct.SelectedIndex = 0
+    $cboHdrProduct.Enabled = $false
+    Set-HeaderPickerTip $Reason
+}
+
+# Only checks the file is there - the multi-megabyte parse waits until the list is opened.
+function Initialize-HeaderPicker {
+    $f = $null
+    try { $f = Find-SupportedProductsXml } catch {}
+    if (-not $f -or -not $f.Path) {
+        Set-HeaderPickerUnavailable '(supportedproducts.xml not found)' $(if ($f -and $f.Error) { $f.Error } else { 'supportedproducts.xml could not be located.' })
+        return
+    }
+    $cboHdrProduct.Items.Clear()
+    [void]$cboHdrProduct.Items.Add('(choose a product...)')
+    $cboHdrProduct.SelectedIndex = 0
+    Set-HeaderPickerTip $f.Path
+}
+
+function Import-HeaderProducts {
+    if ($null -ne $script:HdrProducts -or -not $script:HdrPickOk) { return }
+    $r = $null
+    $form.Cursor = 'WaitCursor'
+    try { $r = Get-HeaderProducts } catch { $r = [pscustomobject]@{ Error = $_.Exception.Message; Products = @() } }
+    finally { $form.Cursor = 'Default' }
+    $script:HdrProducts = @($r.Products)
+    if ($r.Error) {
+        $why = if ($r.Path) { "{0}`r`n{1}" -f $r.Error, $r.Path } else { $r.Error }
+        Set-HeaderPickerUnavailable '(supportedproducts.xml could not be read)' $why
+        return
+    }
+    $cboHdrProduct.BeginUpdate()
+    $cboHdrProduct.Items.Clear()
+    if ($script:HdrProducts.Count) { [void]$cboHdrProduct.Items.Add('(choose a product...)') }
+    else { [void]$cboHdrProduct.Items.Add('(no product needs extra headers)') }
+    foreach ($p in $script:HdrProducts) { [void]$cboHdrProduct.Items.Add($p.Name) }
+    $cboHdrProduct.SelectedIndex = 0
+    $cboHdrProduct.EndUpdate()
+    Set-HeaderPickerTip $r.Path
+}
+
+$cboHdrProduct.Add_Enter({ Import-HeaderProducts })
+$cboHdrProduct.Add_DropDown({ Import-HeaderProducts })
+$cboHdrProduct.Add_SelectionChangeCommitted({
+        $i = $cboHdrProduct.SelectedIndex - 1
+        if ($i -lt 0 -or $i -ge @($script:HdrProducts).Count) { return }
+        $p = $script:HdrProducts[$i]
+        $txt = (@($p.Headers | ForEach-Object { '{0}: {1}' -f $_.Name, $_.Value }) -join "`r`n")
+        # Set before Text, so the TextChanged read-out already names the product.
+        $script:HdrLoadedName = $p.Name; $script:HdrLoadedText = $txt
+        $txtHeaders.Text = $txt
+    })
+$txtHeaders.Add_TextChanged({ Update-HeaderState })
+
 # Registered before any behavioural handler, or Set-Account fires on a half-updated state.
 Register-RadioGroup 'ctx' @($rbCtxUser, $rbCtxSys)
 $rbCtxUser.Checked = $true
@@ -5222,7 +5639,8 @@ $rbCtxUser.Checked = $true
 $pnlSteps.Controls.AddRange(@(
         $lblStep1, $lblTarget, $cboTarget, $lblRunAs, $rbCtxUser, $rbCtxSys, $lblSysNote, $ruleSteps,
         $lblStep2, $lblWinInetCap, $lblLiveProxy, $lblWinHttpCap, $lblWinHttp,
-        $btnRefreshProxy, $btnEditProxy
+        $btnRefreshProxy, $btnEditProxy,
+        $ruleHdr, $lblStep3, $lblHdrSum, $lnkHdrToggle, $lblHdrPick, $cboHdrProduct, $txtHeaders
     ))
 
 $pnlBottom = New-Object System.Windows.Forms.Panel
@@ -5438,6 +5856,7 @@ $script:LastTargetKind = ''
 # Only re-applied when the KIND changes, or a hand-made selection would be thrown away.
 function Sync-ChecksToTarget {
     param([switch]$Quiet)
+    Sync-HeadersToTarget
     if (-not $script:TestChecks -or $script:TestChecks.Count -eq 0) { return }
     $ti = Get-TargetInfo -Target $cboTarget.Text
     if (-not $ti.HostName) { return }
@@ -6438,6 +6857,8 @@ the row above. So a proxy here does not mean the Publisher is using it, and
 "@
 $script:ToolTips.SetToolTip($lblWinHttpCap, $whTip)
 $script:ToolTips.SetToolTip($lblWinHttp, $whTip)
+$script:ToolTips.SetToolTip($txtHeaders, $script:HdrHint)
+$script:ToolTips.SetToolTip($lnkHdrToggle, $script:HdrHint)
 
 $btnRefreshProxy.Add_Click({
         $script:ProxySig.Remove($script:Acct)
@@ -7019,18 +7440,20 @@ function Invoke-Ctx {
     if ($script:Acct -eq 'SYSTEM') { $script:SystemTaskUsed = $true }
     $pp = Get-ProxyParams
     Start-Task -Name ("{0} [{1}]" -f $Name, $script:Acct) -Target $Target -Kind $Kind -Total @($Tests).Count -Work {
-        param($Acct, $Tests, $SelfPath, $SelfSha256, $ExePath, $Url, $Mode, $PHost, $PPort, $PUser, $PPass, $UseDefaultCreds, $MaxFetchChars)
+        param($Acct, $Tests, $SelfPath, $SelfSha256, $ExePath, $Url, $Mode, $PHost, $PPort, $PUser, $PPass, $UseDefaultCreds, $MaxFetchChars, $HeaderText, $HeaderSource)
         if ($Acct -eq 'SYSTEM') {
-            Invoke-SystemContextTests -SelfPath $SelfPath -ExpectedSha256 $SelfSha256 -ExePath $ExePath -Tests $Tests -Url $Url -Mode $Mode -PHost $PHost -PPort $PPort -PUser $PUser -PPass $PPass -UseDefaultCreds $UseDefaultCreds
+            Invoke-SystemContextTests -SelfPath $SelfPath -ExpectedSha256 $SelfSha256 -ExePath $ExePath -Tests $Tests -Url $Url -Mode $Mode -PHost $PHost -PPort $PPort -PUser $PUser -PPass $PPass -UseDefaultCreds $UseDefaultCreds -HeaderText $HeaderText -HeaderSource $HeaderSource
         }
         else {
             $proxy = Get-EffectiveProxy -Mode $Mode -PHost $PHost -PPort $PPort -PUser $PUser -PPass $PPass -UseDefaultCreds $UseDefaultCreds
-            Invoke-RequestedTests -Tests $Tests -Url $Url -ProxyObj $proxy -ProxyMode $Mode -MaxFetchChars $MaxFetchChars
+            $hdrs = (ConvertFrom-HeaderText -Text $HeaderText).Headers
+            Invoke-RequestedTests -Tests $Tests -Url $Url -ProxyObj $proxy -ProxyMode $Mode -MaxFetchChars $MaxFetchChars -Headers $hdrs -HeaderSource $HeaderSource
         }
     } -Params @{
         Acct = $script:Acct; Tests = $Tests; SelfPath = $script:SelfPath; SelfSha256 = $script:SelfSha256; ExePath = (Get-Process -Id $PID).Path
         Url = $cboTarget.Text; Mode = $pp.Mode; PHost = $pp.PHost; PPort = $pp.PPort; PUser = $pp.PUser; PPass = $pp.PPass
         UseDefaultCreds = $pp.UseDefaultCreds; MaxFetchChars = $script:MaxFetchChars
+        HeaderText = (Get-RunHeaderText -Tests $Tests); HeaderSource = (Get-HeaderSource)
     }
 }
 
@@ -7042,6 +7465,7 @@ $btnRun.Add_Click({
             Set-Status -Keep 'Nothing selected - tick at least one check on the left.'
             return
         }
+        if (-not (Confirm-RunHeaders -Tests $tests)) { return }
         Select-Page 0
         Clear-ResultCards -KeepBanner
         $script:LastLogJob = $null
@@ -7071,6 +7495,7 @@ $rbRendered.Add_CheckedChanged($script:ToggleView)
 $rbSource.Add_CheckedChanged($script:ToggleView)
 
 $btnFetch.Add_Click({
+        if (-not (Confirm-RunHeaders -Tests @('Fetch'))) { return }
         Set-BStatus ("Fetching as {0}..." -f $script:Acct) $script:Pal.TextDim
         Invoke-Ctx -Name 'Fetch' -Tests @('Fetch') -Target $srcBox -Kind 'Fetch'
     })
@@ -7109,12 +7534,19 @@ function Show-FetchResult {
     param([string[]]$Lines)
     $script:LastFetch = $Lines
     $meta = @{}; $body = New-Object System.Collections.Generic.List[string]
+    $hdrLines = New-Object System.Collections.Generic.List[string]
     $state = 0
     foreach ($l in $Lines) {
         if ($l -eq '<<<CT-FETCH-META>>>') { $state = 1; continue }
         if ($l -eq '<<<CT-FETCH-BODY>>>') { $state = 2; continue }
         if ($l -eq '<<<CT-FETCH-END>>>') { $state = 3; continue }
-        if ($state -eq 1) { $i = $l.IndexOf('='); if ($i -gt 0) { $meta[$l.Substring(0, $i)] = $l.Substring($i + 1) } }
+        if ($state -eq 1) {
+            $i = $l.IndexOf('=')
+            if ($i -gt 0) {
+                $k = $l.Substring(0, $i)
+                if ($k -eq 'HeaderLine') { $hdrLines.Add($l.Substring($i + 1)) } else { $meta[$k] = $l.Substring($i + 1) }
+            }
+        }
         elseif ($state -eq 2) { $body.Add($l) }
     }
     if ($state -eq 0) {
@@ -7124,12 +7556,21 @@ function Show-FetchResult {
         return
     }
     $html = ($body -join "`r`n")
-    Set-BoxText $srcBox $html
+    $isBin = ([string]$meta['Binary'] -eq 'True')
+    Set-BoxText $srcBox $(if ($isBin) { '(binary file - body not read)' } else { $html })
 
     $trueChars = 0; [void][int]::TryParse([string]$meta['BodyChars'], [ref]$trueChars)
+    $bytes = [long]0; [void][long]::TryParse([string]$meta['ContentLength'], [ref]$bytes)
     $wasCut = ([string]$meta['Truncated'] -eq 'True')
-    $sizeNote = if ($trueChars -gt 0) { '  |  {0:N0} KB' -f [math]::Round($trueChars / 1KB) } else { '' }
-    if ($wasCut) { $sizeNote += ' (showing first {0:N0} KB)' -f [math]::Round($html.Length / 1KB) }
+    # A cut body was not read to the end, so only Content-Length knows the full size.
+    $sizeNote = if ($bytes -gt 0) { '  |  {0:N0} KB' -f [math]::Round($bytes / 1KB) }
+    elseif ($trueChars -gt 0 -and -not $wasCut) { '  |  {0:N0} KB' -f [math]::Round($trueChars / 1KB) }
+    else { '' }
+    if ($wasCut) { $sizeNote += '  |  first {0:N0} KB shown, rest not read' -f [math]::Round($html.Length / 1KB) }
+    if ($meta['ContentEncoding']) { $sizeNote += '  |  {0} (not decoded)' -f $meta['ContentEncoding'] }
+    $hdrSum = @($hdrLines | Where-Object { $_ -like '  Extra headers  :*' })
+    if ($hdrSum.Count) { $sizeNote += '  |  ' + ($hdrSum[0] -replace '^\s*Extra headers\s*:\s*', 'custom headers: ') }
+    try { $tipB.SetToolTip($lblBStatus, $(if ($hdrLines.Count) { $hdrLines -join "`r`n" } else { '' })) } catch {}
 
     if ($meta['Error']) {
         Set-BStatus ("FAILED as {0}: {1}" -f $script:Acct, $meta['Error']) $script:Pal.Error
@@ -7147,7 +7588,12 @@ function Show-FetchResult {
             ($ctype -eq '' -and $html -match '(?i)^\s*(<!doctype\s+html|<html\b)')
             $tooBig = ($html.Length -gt 1048576)
 
-            if ([string]::IsNullOrWhiteSpace($html)) {
+            if ($isBin) {
+                $what = if ($ctype) { [System.Net.WebUtility]::HtmlEncode($ctype) } else { 'no content type' }
+                if ($bytes -gt 0) { $what += ', {0:N0} bytes' -f $bytes }
+                $script:BrowserWeb.DocumentText = Get-InfoDoc ('Binary file ({0}) - not rendered. Use File download on the TESTS tab to check it.' -f $what) $null
+            }
+            elseif ([string]::IsNullOrWhiteSpace($html)) {
                 $script:BrowserWeb.DocumentText = Get-InfoDoc 'Empty response body.' $null
             }
             elseif (-not $isHtml -or $tooBig) {
@@ -7490,6 +7936,8 @@ function Set-InitialWindowSize {
     catch {}
 }
 Set-InitialWindowSize $form -FloorHeight (Get-RailFitHeight)
+# After the tooltips exist, so the picker can show the file path or why it is unavailable.
+Initialize-HeaderPicker
 # Primes the remembered kind, which also keeps the rail's -On ticks and DefaultsByKind in step.
 Sync-ChecksToTarget -Quiet
 
@@ -7502,223 +7950,3 @@ foreach ($job in @($script:Jobs)) { try { [void]$job.PS.BeginStop($null, $null) 
 try { $script:Jobs.Clear(); $script:Retired.Clear() } catch {}
 # Leave no artefacts behind: task, TaskCache entries and any legacy folder.
 try { if ($script:SystemTaskUsed) { Remove-AllTaskArtifacts | Out-Null } } catch {}
-# SIG # Begin signature block
-# MIIovgYJKoZIhvcNAQcCoIIorzCCKKsCAQExDzANBglghkgBZQMEAgEFADB5Bgor
-# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBLghoyWjcR8r0z
-# bjcLmrFk9FIy8q00YJapuOdi5llE+aCCIbswggWNMIIEdaADAgECAhAOmxiO+dAt
-# 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
-# EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
-# BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
-# Fw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2Vy
-# dCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lD
-# ZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoC
-# ggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4SmnPVirdprNrnsbhA3E
-# MB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6fqVcWWVVyr2iTcMKy
-# unWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O7F5OyJP4IWGbNOsF
-# xl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZVu7Ke13jrclPXuU1
-# 5zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4FfYj1gj4QkXCrVYJB
-# MtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLmqaBn3aQnvKFPObUR
-# WBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMreSx7nDmOu5tTvkpI6
-# nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/chsrIRt7t/8tWMcCxB
-# YKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+UDCEdslQpJYls5Q5S
-# UUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xMdT9j7CFfxCBRa2+x
-# q4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUbAgMBAAGjggE6MIIB
-# NjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFdZEzfLmc/57qYrhwP
-# TzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAOBgNVHQ8BAf8EBAMC
-# AYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
-# Y2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
-# bS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0fBD4wPDA6oDigNoY0
-# aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNzdXJlZElEUm9vdENB
-# LmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEMBQADggEBAHCgv0Nc
-# Vec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLtpIh3bb0aFPQTSnov
-# Lbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouyXtTP0UNEm0Mh65Zy
-# oUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jSTEAZNUZqaVSwuKFW
-# juyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAcAgPLILCsWKAOQGPF
-# mCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2h5b9W9FcrBjDTZ9z
-# twGpn1eqXijiuZQwggawMIIEmKADAgECAhAIrUCyYNKcTJ9ezam9k67ZMA0GCSqG
-# SIb3DQEBDAUAMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMx
-# GTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0IFRy
-# dXN0ZWQgUm9vdCBHNDAeFw0yMTA0MjkwMDAwMDBaFw0zNjA0MjgyMzU5NTlaMGkx
-# CzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4
-# RGlnaUNlcnQgVHJ1c3RlZCBHNCBDb2RlIFNpZ25pbmcgUlNBNDA5NiBTSEEzODQg
-# MjAyMSBDQTEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDVtC9C0Cit
-# eLdd1TlZG7GIQvUzjOs9gZdwxbvEhSYwn6SOaNhc9es0JAfhS0/TeEP0F9ce2vnS
-# 1WcaUk8OoVf8iJnBkcyBAz5NcCRks43iCH00fUyAVxJrQ5qZ8sU7H/Lvy0daE6ZM
-# swEgJfMQ04uy+wjwiuCdCcBlp/qYgEk1hz1RGeiQIXhFLqGfLOEYwhrMxe6TSXBC
-# Mo/7xuoc82VokaJNTIIRSFJo3hC9FFdd6BgTZcV/sk+FLEikVoQ11vkunKoAFdE3
-# /hoGlMJ8yOobMubKwvSnowMOdKWvObarYBLj6Na59zHh3K3kGKDYwSNHR7OhD26j
-# q22YBoMbt2pnLdK9RBqSEIGPsDsJ18ebMlrC/2pgVItJwZPt4bRc4G/rJvmM1bL5
-# OBDm6s6R9b7T+2+TYTRcvJNFKIM2KmYoX7BzzosmJQayg9Rc9hUZTO1i4F4z8ujo
-# 7AqnsAMrkbI2eb73rQgedaZlzLvjSFDzd5Ea/ttQokbIYViY9XwCFjyDKK05huzU
-# tw1T0PhH5nUwjewwk3YUpltLXXRhTT8SkXbev1jLchApQfDVxW0mdmgRQRNYmtwm
-# KwH0iU1Z23jPgUo+QEdfyYFQc4UQIyFZYIpkVMHMIRroOBl8ZhzNeDhFMJlP/2NP
-# TLuqDQhTQXxYPUez+rbsjDIJAsxsPAxWEQIDAQABo4IBWTCCAVUwEgYDVR0TAQH/
-# BAgwBgEB/wIBADAdBgNVHQ4EFgQUaDfg67Y7+F8Rhvv+YXsIiGX0TkIwHwYDVR0j
-# BBgwFoAU7NfjgtJxXWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMGA1Ud
-# JQQMMAoGCCsGAQUFBwMDMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYYaHR0
-# cDovL29jc3AuZGlnaWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2FjZXJ0
-# cy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNVHR8E
-# PDA6MDigNqA0hjJodHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVz
-# dGVkUm9vdEc0LmNybDAcBgNVHSAEFTATMAcGBWeBDAEDMAgGBmeBDAEEATANBgkq
-# hkiG9w0BAQwFAAOCAgEAOiNEPY0Idu6PvDqZ01bgAhql+Eg08yy25nRm95RysQDK
-# r2wwJxMSnpBEn0v9nqN8JtU3vDpdSG2V1T9J9Ce7FoFFUP2cvbaF4HZ+N3HLIvda
-# qpDP9ZNq4+sg0dVQeYiaiorBtr2hSBh+3NiAGhEZGM1hmYFW9snjdufE5BtfQ/g+
-# lP92OT2e1JnPSt0o618moZVYSNUa/tcnP/2Q0XaG3RywYFzzDaju4ImhvTnhOE7a
-# brs2nfvlIVNaw8rpavGiPttDuDPITzgUkpn13c5UbdldAhQfQDN8A+KVssIhdXNS
-# y0bYxDQcoqVLjc1vdjcshT8azibpGL6QB7BDf5WIIIJw8MzK7/0pNVwfiThV9zeK
-# iwmhywvpMRr/LhlcOXHhvpynCgbWJme3kuZOX956rEnPLqR0kq3bPKSchh/jwVYb
-# KyP/j7XqiHtwa+aguv06P0WmxOgWkVKLQcBIhEuWTatEQOON8BUozu3xGFYHKi8Q
-# xAwIZDwzj64ojDzLj4gLDb879M4ee47vtevLt/B3E+bnKD+sEq6lLyJsQfmCXBVm
-# zGwOysWGw/YmMwwHS6DTBwJqakAwSEs0qFEgu60bhQjiWQ1tygVQK+pKHJ6l/aCn
-# HwZ05/LWUpD9r4VIIflXO7ScA+2GRfS0YW6/aOImYIbqyK+p/pQd52MbOoZWeE4w
-# gga0MIIEnKADAgECAhANx6xXBf8hmS5AQyIMOkmGMA0GCSqGSIb3DQEBCwUAMGIx
-# CzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3
-# dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0IFRydXN0ZWQgUm9vdCBH
-# NDAeFw0yNTA1MDcwMDAwMDBaFw0zODAxMTQyMzU5NTlaMGkxCzAJBgNVBAYTAlVT
-# MRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1
-# c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTEwggIi
-# MA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC0eDHTCphBcr48RsAcrHXbo0Zo
-# dLRRF51NrY0NlLWZloMsVO1DahGPNRcybEKq+RuwOnPhof6pvF4uGjwjqNjfEvUi
-# 6wuim5bap+0lgloM2zX4kftn5B1IpYzTqpyFQ/4Bt0mAxAHeHYNnQxqXmRinvuNg
-# xVBdJkf77S2uPoCj7GH8BLuxBG5AvftBdsOECS1UkxBvMgEdgkFiDNYiOTx4OtiF
-# cMSkqTtF2hfQz3zQSku2Ws3IfDReb6e3mmdglTcaarps0wjUjsZvkgFkriK9tUKJ
-# m/s80FiocSk1VYLZlDwFt+cVFBURJg6zMUjZa/zbCclF83bRVFLeGkuAhHiGPMvS
-# GmhgaTzVyhYn4p0+8y9oHRaQT/aofEnS5xLrfxnGpTXiUOeSLsJygoLPp66bkDX1
-# ZlAeSpQl92QOMeRxykvq6gbylsXQskBBBnGy3tW/AMOMCZIVNSaz7BX8VtYGqLt9
-# MmeOreGPRdtBx3yGOP+rx3rKWDEJlIqLXvJWnY0v5ydPpOjL6s36czwzsucuoKs7
-# Yk/ehb//Wx+5kMqIMRvUBDx6z1ev+7psNOdgJMoiwOrUG2ZdSoQbU2rMkpLiQ6bG
-# RinZbI4OLu9BMIFm1UUl9VnePs6BaaeEWvjJSjNm2qA+sdFUeEY0qVjPKOWug/G6
-# X5uAiynM7Bu2ayBjUwIDAQABo4IBXTCCAVkwEgYDVR0TAQH/BAgwBgEB/wIBADAd
-# BgNVHQ4EFgQU729TSunkBnx6yuKQVvYv1Ensy04wHwYDVR0jBBgwFoAU7NfjgtJx
-# XWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMGA1UdJQQMMAoGCCsGAQUF
-# BwMIMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYYaHR0cDovL29jc3AuZGln
-# aWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2FjZXJ0cy5kaWdpY2VydC5j
-# b20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNVHR8EPDA6MDigNqA0hjJo
-# dHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNy
-# bDAgBgNVHSAEGTAXMAgGBmeBDAEEAjALBglghkgBhv1sBwEwDQYJKoZIhvcNAQEL
-# BQADggIBABfO+xaAHP4HPRF2cTC9vgvItTSmf83Qh8WIGjB/T8ObXAZz8OjuhUxj
-# aaFdleMM0lBryPTQM2qEJPe36zwbSI/mS83afsl3YTj+IQhQE7jU/kXjjytJgnn0
-# hvrV6hqWGd3rLAUt6vJy9lMDPjTLxLgXf9r5nWMQwr8Myb9rEVKChHyfpzee5kH0
-# F8HABBgr0UdqirZ7bowe9Vj2AIMD8liyrukZ2iA/wdG2th9y1IsA0QF8dTXqvcnT
-# mpfeQh35k5zOCPmSNq1UH410ANVko43+Cdmu4y81hjajV/gxdEkMx1NKU4uHQcKf
-# ZxAvBAKqMVuqte69M9J6A47OvgRaPs+2ykgcGV00TYr2Lr3ty9qIijanrUR3anzE
-# wlvzZiiyfTPjLbnFRsjsYg39OlV8cipDoq7+qNNjqFzeGxcytL5TTLL4ZaoBdqbh
-# OhZ3ZRDUphPvSRmMThi0vw9vODRzW6AxnJll38F0cuJG7uEBYTptMSbhdhGQDpOX
-# gpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAlZ66RzIg9sC+NJpud/v4+7RWsWCiKi9EO
-# LLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1MIDpMPx0LckTetiSuEtQvLsNz3Qbp7wG
-# WqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZsq8WhbaM2tszWkPZPubdcMIIG7TCCBNWg
-# AwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0BAQsFADBpMQswCQYDVQQG
-# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
-# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
-# MB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEwNDIzNTk1OVowYzELMAkGA1UEBhMCVVMx
-# FzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQDEzJEaWdpQ2VydCBTSEEy
-# NTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIwMjYgMTCCAiIwDQYJKoZI
-# hvcNAQEBBQADggIPADCCAgoCggIBALZ7pvLJ/s1K+NSbTGWz/TjGMPh8CQ6RucZC
-# Lv5anHzWJjF/NWJrFIhy24fcpKXlgRiky4WAawDfU3YP0BMxt9l3Dm5oCG5Z69Aq
-# EN1kgHg2epx+l+lZBcmJCcN0ASURML5uFIS80sZsDwO3BSkUxDjLJhBI+qiZP3ai
-# xAC/qEGLjsBNlLol9VZ7pfGEXiMlneJIC5/YKuizVzNFKZZEeoy/0B8Zm+nzKBgS
-# WG52lCO1w+nCg6XpCtklTJXeIg283hw7TmmsZXR+SMbjbrEOvZ3fP2VxIgeR28Y9
-# 0ZStd3F9VuA5RVynb/whITPAo9b75Zr4Ta6Mj3URm26QZYMn/FnbuTegcoRcFEZ9
-# FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QTFg33otX+bFRsIolvykE1jive4PuESaT8
-# zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrLl5ya0m5doH/ScpaZCZVl6pNUOCybMc/k
-# xC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/2nXpQNMu1PT5prW83vV8d67WowuUs0Hd
-# Y4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9t+5eQ02GDwy0ODjdzi0xlp70W+ow63/0
-# ++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv3vUPItdwroczk9icflf55W1zOEKAcJVA
-# IXpcMCU9AgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQUyWOK
-# MC7USvtulPPm40B+9ezN4jAfBgNVHSMEGDAWgBTvb1NK6eQGfHrK4pBW9i/USezL
-# TjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgwgZUGCCsG
-# AQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdpY2VydC5j
-# b20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNvbS9EaWdp
-# Q2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZTSEEyNTYyMDI1Q0ExLmNy
-# dDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGln
-# aUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hBMjU2MjAyNUNBMS5j
-# cmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcBMA0GCSqGSIb3DQEB
-# CwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0oQLFr0mLywSLaDXQIENoyKqxrFbJblzCV
-# P/pkXmwXOdrOpWygLzlT12os5ipDCy35RBCg2UMeApEtrfGhz45F4Wt4WGdNdIbR
-# Wt3YTYJmpR+b7lr4d7Uwn+H600u4D7RnOGf8Wj4UNgAdZkfHhHv1mx9EVh71SJel
-# cEN/oORSjXzdjfw1iZH9d8Nh/thn6hH23d+VsPAr6GAYyzSA02nXD1nYLI7Ijmiv
-# +xLCiYC41DSFYL3GhTiy0PxpawPtGRyaBVGzq+UiTfM8pD7KVyF5aQyWP4KhVGUU
-# Tnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JETjajHug2AL+v5jhtKVnd3D0rbHXEu27o
-# +Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ9lOCLLYcsQeSWmvKqzpAec9etE14jOQA
-# zLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D73FLje1O5b3HR5eHs0NzU/+xX7NbEdcof
-# y0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94lbUveOiJBI+xZEbGRsMNbXmMREUTgu+Oc
-# a7Y73MPWcslIx2VhkSKSXjDbD6rgg39H5Mh7QfieAIjWagkJNt68Yfim6cjEzVSi
-# LSeZfdkr5dtFPTW6jATlWJdYeeDRGCyatf8R1hSjzSvdN8yWQPT9gzCCB8kwggWx
-# oAMCAQICEAlBhSwxLm93rMd0RNayLkYwDQYJKoZIhvcNAQELBQAwaTELMAkGA1UE
-# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
-# dCBUcnVzdGVkIEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENB
-# MTAeFw0yNjAzMTEwMDAwMDBaFw0yNzA0MzAyMzU5NTlaMIHRMRMwEQYLKwYBBAGC
-# NzwCAQMTAlVTMRkwFwYLKwYBBAGCNzwCAQITCENvbG9yYWRvMR0wGwYDVQQPDBRQ
-# cml2YXRlIE9yZ2FuaXphdGlvbjEUMBIGA1UEBRMLMjAxMzE2MzgzMjcxCzAJBgNV
-# BAYTAlVTMREwDwYDVQQIEwhDb2xvcmFkbzEUMBIGA1UEBxMLQ2FzdGxlIFJvY2sx
-# GTAXBgNVBAoTEFBhdGNoIE15IFBDLCBMTEMxGTAXBgNVBAMTEFBhdGNoIE15IFBD
-# LCBMTEMwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCmFrmhTn0idojJ
-# 7d51YC3OJjnDjtWd/u1iGtKr+/61XDDQ0uvrt5yzd0++cH4hIFRvI5Xk6Ie6GWuR
-# /DIiNZhMHnmVUx1L/9XkUHp/KAwdwkeYtTn6Dyhcqbxild42QmSYaCoTz5tpz99i
-# ZqcarQQ8c85j/6OMt312iixZD/OBcGokpkllnkyvQnnXib4+hXtCrtyomRTU857J
-# fkPZKUdHKk8WElPi9PtIHjoWoNQkTIFUeqONuADgVcTha7cQKgHphcKhqZT+GHIC
-# NyHiL7ecBrNGgox9Zpd2Xbl845WvXrbyIwpxbwV68nsLTlxNA7faXEDdSMu4uqwN
-# LE8hcEUfETvAZ0A1xqnFrERFPdXQ0xflKuZVSLDak5mYKpb6CmcRlCrBj8SXj7NM
-# 1QPETxMbsWknnmFxhcj/mBkDITdBXpBJnSKB2xLwzC8eZTqlYQ7gDqoIcEAJv/Pd
-# SDIVRbCB9T8ziLmIYBAMjKY1tPMyMI+kG4+pChadsD644tKlzzUXyHvwvbHOuzwr
-# vwq8UsMrG27wQA6uW4nZrgaYmVbLTSikYhTVczV7txTuHj8O6W2E87LVL6TPntLp
-# kXC1TyRJ3jqBXDK+MjzvaQqcOgDwETNTRkLBOMsy3ByChCKfW6Ze4rdmzqBK5OPi
-# ohJ3LT7Kp2WzJq9GX48C6ytA9WwGDwIDAQABo4ICAjCCAf4wHwYDVR0jBBgwFoAU
-# aDfg67Y7+F8Rhvv+YXsIiGX0TkIwHQYDVR0OBBYEFEsL1EbO9agQBUggqfsA2InI
-# I6VQMD0GA1UdIAQ2MDQwMgYFZ4EMAQMwKTAnBggrBgEFBQcCARYbaHR0cDovL3d3
-# dy5kaWdpY2VydC5jb20vQ1BTMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggr
-# BgEFBQcDAzCBtQYDVR0fBIGtMIGqMFOgUaBPhk1odHRwOi8vY3JsMy5kaWdpY2Vy
-# dC5jb20vRGlnaUNlcnRUcnVzdGVkRzRDb2RlU2lnbmluZ1JTQTQwOTZTSEEzODQy
-# MDIxQ0ExLmNybDBToFGgT4ZNaHR0cDovL2NybDQuZGlnaWNlcnQuY29tL0RpZ2lD
-# ZXJ0VHJ1c3RlZEc0Q29kZVNpZ25pbmdSU0E0MDk2U0hBMzg0MjAyMUNBMS5jcmww
-# gZQGCCsGAQUFBwEBBIGHMIGEMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
-# Y2VydC5jb20wXAYIKwYBBQUHMAKGUGh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
-# bS9EaWdpQ2VydFRydXN0ZWRHNENvZGVTaWduaW5nUlNBNDA5NlNIQTM4NDIwMjFD
-# QTEuY3J0MAkGA1UdEwQCMAAwDQYJKoZIhvcNAQELBQADggIBAB+ZTb1BVZB0FiG8
-# voHj1X6KDkHT2iaeyBtzclOYGpkRDubMDztoEh/kSlYY4aHs+i7IOAL0JLaWBaNx
-# f4+BOU5TU/6TBsBqrNw3k/keSWXhkKG8TG6gbOk3FlvC1Vaio9MwL6kOCIcnlIXw
-# +DIgqe4xFbe3UYb6d8LQZqpHCB98yT7nzOgiaKfE8B4ldqMr/ZPMFZ1RV1k3VG8l
-# qIpZF2Z2hXve5gcRMn/vohC/NQYuNTsnOziuFHA+w4d0BAhdRPukFMRvNcpKYWtf
-# vwFW9Kz8YlJfXKVs7P034GY08MWP89GSNL8jP1LdNcaxT1Vwao2kfDsTgM44Bo3E
-# 8pG0ne1KCT9jBHmi/UikZazXkong9vfg7LmWqoX5BeSRlsmg4alkoZqLPbsBuTxG
-# H/uBTl+omarkA+HFZYczgVaJq3GB/nve7z5oJkTKfoRmV+ungzbML42sxb1GXJQy
-# A3t6w8Bw4b76188qaxZiK4Z0mZAkM5Xt7I1UglR6I1EFdxvgZYioVBH/4eCoxiwg
-# Ad3np7sk2OHNOLbY5LLepi/brPoZ4ZiW0ycuJPx91zFSbySYMbQ1rHf16lD2DP9D
-# da/oN6yed825gYbar00PzcDjqlPZzs+CImYqG055nfZDzwip+Bu09AaTzHsYNevK
-# kNb21I0wTdWZauRdVYHUj3qblAlwMYIGWTCCBlUCAQEwfTBpMQswCQYDVQQGEwJV
-# UzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRy
-# dXN0ZWQgRzQgQ29kZSBTaWduaW5nIFJTQTQwOTYgU0hBMzg0IDIwMjEgQ0ExAhAJ
-# QYUsMS5vd6zHdETWsi5GMA0GCWCGSAFlAwQCAQUAoIGEMBgGCisGAQQBgjcCAQwx
-# CjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGC
-# NwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkEMSIEICSyKXI78Pg/HSMp
-# kCQGF9uU8gMmHJAY16Xk4tmIuBVNMA0GCSqGSIb3DQEBAQUABIICAC6lYQqwcxbU
-# INkpQppJ9QK5ooXw/df4TxxTAmZkdWE2D/255N6k60ZMYZBClrTqMFAgiHZDP24W
-# 7wBAvfS+EpLyMKF+Y88AqNqdevsnHFaH5yiZQsFnwdgw/cklIXh3JH90F2vBBmml
-# zgg+TZu+dBpDcg0j/slHnTyPfONilJ0Z+M2nNP38Y6gpkWSuOde1M7qKFj+wW1Lt
-# iih7+paGZez3netcr87227FzixhtFjwxVniXcrVqYZGLT+akdpFQyZfXgsvj8HqL
-# 97F5sp68A1/nlbnjh/tQebEdJ9zMLxnkWD/HWXznfe0pIatWXHBhHly5uNaw1j+E
-# uzVBlBBstHPyxJ+6QvmJMqVDKBrygxO5nCcJ1B9XmbYXbY67KOmG7mNjw0nrPFF/
-# tiZmza107UiwfSwl6MEU+Dj9OvYo5MLYqLeB3oVcW+adB/YmW4Jmd2HBc/9w2ffJ
-# UdR3qdP6XO4d0IJ0kMAayCz0ND4hB4QMIkB8OKY7wOzut6A8azo58/Ln1EWQZMP+
-# SjJJZNE3e5kIOiwMNR6FtO28ILyVqKZhCMszCT7yR8CanV9rufsjNGvfPPj5vdEC
-# eECTxFi1suS6igB867kMPLtBkWL1N6YKDY0Z06Mo98Mo2N16FCJYfVHfd2CPFXK+
-# 7dsBph8QnaOJqMFemK6e03IXnu/x0QkPoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMw
-# ggMPAgEBMH0waTELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMu
-# MUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0
-# MDk2IFNIQTI1NiAyMDI1IENBMQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQME
-# AgEFAKBpMBgGCSqGSIb3DQEJAzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8X
-# DTI2MTExMDE3NTY0MlowLwYJKoZIhvcNAQkEMSIEIL/vod2dQ9oPHtIPMHC7N9kq
-# jj6zH4oZwhE41Zo3ILRZMA0GCSqGSIb3DQEBAQUABIICAJ6CaIMNCEJSM+RRi1QV
-# 11w/K+dZp5GHTtSDV9aVLUy3PGhkjXGRrIsxQW8hDJBBYDcpIiqPPkSlWqDn2s8o
-# Ibyy1sobFLK3ZsgOXNFizn//vsNuwKzZ9Y30WE9i6UsBaYOkr+EOCyWh5pcwXhXB
-# ZrUu9RxHNGQ1bw/zHTgKTT+7WLP/SKXA+WTmC6KwADe3Ifre5JWgByPCG74wPWaX
-# udX219r1r2NgVPaxOzVuN/rtiMvMtWbIwmQ4nMyPB9ES4I0kP1hSRRX07ZIRH44/
-# teJ6BlkQhQHRO3Japdl2LNVl1xFt5+cufZZcqxJpnmkK4vWxcVxfAe7C50OoUTVH
-# QLfwk45LRvqdV+UAbpCs6tlZLdSRDSiEfMRqHa+HKc2qMdR8bLloxZ5fT9sYgXNS
-# 0MClj0RGCim77fcWmp+MbSOJH3soz9YRnp89kbEeo/yrbL3sOZXsEpFXhcP6+jlJ
-# mGhAC0QZrjLVb68Fs1rV9ogPZVZwOJ8ise8w8mARmOzxJxlYt898EDy/P2esYa+z
-# XsZnvYoOyCN7Ojx9aCepXvK0BFW56SAt9pIRbXDh0RYAFhAdETC+PnoYn8YeEelM
-# ANV0MgHquU+37kx5l07ZRFYJz+KcoUt4GeddDqk2SzoYzZVirCZz+wHudLzSxtG2
-# HVsS+MYPNny813MUG/nSf3ie
-# SIG # End signature block

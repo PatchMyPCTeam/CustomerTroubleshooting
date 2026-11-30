@@ -93,6 +93,26 @@ This re-applies only when the *kind* of target changes.
 | **Logged-on user** | What *you* can reach. Your account holds a Kerberos ticket, so an authenticating proxy usually lets you straight through. |
 | **SYSTEM** | What the **service** can reach. SYSTEM presents the machine account `DOMAIN\HOSTNAME$` — which is very often the account a proxy refuses. *Requires an elevated session.* |
 
+### Request headers
+
+Some vendors only serve a download when the request carries specific headers, typically a browser `User-Agent`. Publisher sends these per product, from `AdditionalDownloadHeaders` in `supportedproducts.xml`.
+
+The section starts collapsed to one row under **Proxy** that shows what will be sent: `none`, the header count and where they came from, or the number of invalid lines. Click **Show** at the end of that row to open the product picker and, below it, the header box. Click **Hide** to fold them away again. Collapsing only hides the box; its headers are still sent.
+
+Type one `Name: Value` per line. Blank lines and lines starting with `#` are skipped. Only **HTTP(S) GET**, **File download** and the **BROWSER** tab's fetch send them; every other check ignores them, and the box is greyed out when the target is not a web address. Invalid lines are listed before the run starts, not silently dropped.
+
+**Load from product** fills the box with one product's headers, which you can then edit. It reads `supportedproducts.xml` from disk and never downloads it. It finds the install folder from the `Path` value under `HKLM\SOFTWARE\Patch My PC Publishing Service` (or its `WOW6432Node` copy), then the default Program Files folder. The `Supported Products` sub-folder copy is the fallback. Hover the list to see which file it read. When Publisher is not installed, or the file is missing or cannot be read, the list says so and is greyed out; the tooltip gives the reason. You can still type headers by hand. The file holds no download URLs, so pick the product that matches the URL yourself.
+
+The headers behave as they do in Publisher:
+
+- Each one **replaces** the tool's own header of the same name, so a custom `User-Agent` is the only one sent.
+- They are sent exactly as written, including non-standard names such as `Method` or `Authority`.
+- Compressed responses are **not** decoded. When `Accept-Encoding` gets a compressed reply, File download shows the `Content-Encoding` and notes that its size, hash and file type describe the compressed bytes. Publisher does not decompress either, so that may be what it saves to disk.
+
+The results list every custom header that was sent, and where it came from.
+
+When a 403, 406 or 429 comes from a vendor CDN (Akamai, Cloudflare or Amazon CloudFront, read from the response headers), **HTTP(S) GET** and **File download** say so and point here: that is usually bot protection judging the request headers, not a block on the network. A generic "Access Denied" page alone no longer counts as proof of a web filter; File download only blames a filtering product when the page names one or uses filter-specific wording.
+
 ## Results
 
 Every check produces a card. Click a card to open its full output.
@@ -107,7 +127,7 @@ The complete transcript. **Save log…** writes it to a text file that can be sh
 
 Fetches a http target using the selected account and proxy.
 
-It is a **viewer, not a browser**: page scripts are stripped before rendering, frames and plugin objects are removed, and every outbound navigation is cancelled and counted. Switch to **HTML source** to see the raw bytes exactly as received.
+It is a **viewer, not a browser**: page scripts are stripped before rendering, frames and plugin objects are removed, and every outbound navigation is cancelled and counted. Switch to **HTML source** to see the raw bytes exactly as received. Binary files such as installers are not read or rendered; run **File download** on them instead.
 
 This is how you catch a captive portal or a proxy block page that returns a perfectly healthy `200 OK`.
 
@@ -141,7 +161,19 @@ Every check resolves the proxy from the registry **at the moment it runs**
 No PsExec. The tool registers a **one-shot Scheduled Task** in the root of the Task Scheduler Library, runs it as `NT AUTHORITY\SYSTEM`, streams the results back live, then deletes the task **and its registry entries**.
 
 - Run parameters are written to a file only SYSTEM and Administrators can read, DPAPI-encrypted at machine scope, and securely overwritten afterwards.
+- Custom request headers travel inside that same encrypted file as plain data. They are only parsed as `Name: Value` and never run as code.
 - The task never runs the script from where you saved it. Each run copies it into a new `%SystemRoot%\Temp\PMPC-ConnTest-<guid>` folder that only SYSTEM and Administrators can change, checks the copy's SHA-256 against the file as it was when the tool started, and deletes the copy when the run ends. If the original has changed since launch, the SYSTEM run is refused.
 - The task is registered disabled, with an expiring trigger and `DeleteExpiredTaskAfter`, so nothing survives a crash.
 - The tool only ever touches a task carrying its own marker in the description.
 - **Important:** save the script to a folder only administrators can change, such as `C:\Program Files`.
+
+> [!IMPORTANT]
+> **Check the signature before you run it elevated**
+>
+> Neither the tool nor the SYSTEM task checks the script's signature. Both run with `-ExecutionPolicy Bypass`. A self-check would prove nothing, because a tampered script could simply remove it. Check it yourself:
+>
+> ```powershell
+> Get-AuthenticodeSignature .\Invoke-ConnectivityTest.ps1 | Format-List Status, SignerCertificate
+> ```
+>
+> `Status` must be `Valid` and the signer subject must start with `CN="Patch My PC, LLC"`. If the status is anything else, for example `HashMismatch` or `NotSigned`, do not run it elevated. Get a fresh copy from Patch My PC.
